@@ -71,6 +71,7 @@ sendat 1 AT+CMGL=4   →  3741 字节，8 条短信，stat 全为 1（REC READ�
 | `usr/bin/smstrun.py` | 主进程：读 `/tmp/smstrunt.at`、解码、合并分段、推送、DNS 兜底 |
 | `usr/bin/smstrun.sh` | 原厂 `smstrun.sh` 的修复版（`AT+CMGL=4` + URC 过滤） |
 | `usr/bin/smstrun-restart.sh` | 手工重启转发器 |
+| `usr/bin/smstrun-watchdog.sh` | 守护：cron 每 5 分钟检查，进程死了自动拉起 |
 | `usr/bin/patch-modem-lua.py` | patch `modem.lua`，加输入框并让表单真正保存 |
 | `tests/` | 单元测试与真机验证脚本 |
 | `tools/check-inline-js.sh` 等 | CI 自检 |
@@ -210,6 +211,10 @@ sh /usr/bin/smstrun-restart.sh
 12. **「还没拼齐」必须返回空串**。`smstrun.py` 靠 `"发件人" in out` 判断要不要推送，合并函数如果没攒齐就把原始碎片回传，等于把半截消息又推出去了——这正是要修的问题本身。
 13. **首条 PDU 不能丢**。新进程起来时 AT 应答缓冲里可能已经躺着第一条短信，去重指纹要等它完整解码后才落盘，否则首条永远推不出去。
 14. **去重指纹要带上分段号**。指纹只用「发件人 + 发件时间」的话，长短信的第 2、3 段会被当成新短信反复推送；`smstrun.sh` 里要把 `Reference number` 与段号一起并进指纹。
+15. **不要用符号链接"固定" AT 端口**。曾经用 `/dev/ttyUSB1 -> /dev/ttyUSB2` 指向活口，结果模组 USB 重枚举时内核把 `ttyUSB1` 这个编号分给真实接口，悬空的链接挡住了 mdev 建真节点，AT 通道彻底锁死——而 `smstrun.py` 照样每 5 秒打印"未检测到新消息"，看起来一切正常，静默空跑了 29 天。现在改为每轮动态探测：`probe_at` 逐个 tty 发 `AT` 谁回 `OK` 用谁，结果缓存在 `/tmp/smstrun-atport`，用前校验、失效重探；探测前还会按 `/sys/class/tty/ttyUSBn/dev` 的 `maj:min` 补建被挡掉的 `/dev` 节点。
+16. **空存储 ≠ 端口坏了**。`AT+CMGL=4` 在没有短信时只回一个 `OK`，早先的实现只认 `+CMGL:`，于是每轮都误判端口失效、反复重探并刷 syslog。现在 `*+CMGL:*|*OK*` 都算端口正常。
+17. **日志写 tmpfs 会撑爆进程内存**。`/tmp` 是内存盘，`nohup ... >/tmp/smstrun.log` 下 glibc 的 `write()` 会把最近写过的页缓存在进程地址空间里，日志涨到 13 MB 时 python 的 RSS 也跟着涨到 14 MB+，几十天后被 OOM 打死（实测 11/02 就是这么死的）。现在进程启动时把日志截到 1 MB（保留尾部），配合 watchdog 重启即自愈。
+18. **主进程没有 respawn**。`/etc/init.d/modeminit` 只在开机时 `python3 /usr/bin/smstrun.py &` 一次，进程死了不会自动回来。`smstrun-watchdog.sh` 挂 cron 每 5 分钟自检，兼作内存回收。
 
 ---
 

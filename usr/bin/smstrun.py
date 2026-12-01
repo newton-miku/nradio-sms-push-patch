@@ -22,6 +22,8 @@ FEISHU_CONF = "/usr/bin/smstrun-feishu.conf"
 TOKEN_CONF = "/usr/bin/smstrun.conf"
 TITLE_CONF = "/usr/bin/smstrun-title.conf"
 SUMMARY_PATH = "/tmp/smstrunsum.conf"
+LOG_PATH = "/tmp/smstrun.log"
+LOG_MAX_BYTES = 1 * 1024 * 1024  # /tmp 是内存盘, 日志截断到 1MB, 防 write() 内存膨胀被打死
 LOCK_FILE = "/tmp/smstrun.lock"
 
 # tailscale 的 MagicDNS 会把 /etc/resolv.conf 改成指向 100.100.100.100，
@@ -363,11 +365,32 @@ def run_smstrun():
     return stdout
 
 
+def truncate_log():
+    """启动时把 /tmp/smstrun.log 截到 LOG_MAX_BYTES 以内（保留尾部）。
+
+    /tmp 是 tmpfs（占内存），stdout 重定向到日志文件时，glibc 的 write()
+    会把最近写过的页缓存在进程地址空间里，日志无限增长就等于 python
+    进程的 RSS 无限增长（实测 13MB 日志对出 14MB RSS），几十天后触发
+    OOM 被打死。每次（守护脚本拉起的）启动顺手截断即可根治。
+    """
+    try:
+        if os.path.getsize(LOG_PATH) > LOG_MAX_BYTES:
+            with open(LOG_PATH, 'rb') as f:
+                f.seek(-LOG_MAX_BYTES, os.SEEK_END)
+                tail = f.read()
+            with open(LOG_PATH, 'wb') as f:
+                f.write(tail)
+            print("日志超过 %d 字节，已截断保留尾部。" % LOG_MAX_BYTES)
+    except Exception as e:
+        print("截断日志失败: ", e)
+
+
 def forward():
     if not check_lock(LOCK_FILE):
         return
 
     try:
+        truncate_log()
         feishu_url = read_conf(FEISHU_CONF)
         token = read_conf(TOKEN_CONF)
         if not feishu_url and not token:

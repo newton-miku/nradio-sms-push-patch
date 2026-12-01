@@ -36,6 +36,31 @@ chmod +x /usr/bin/smstrun.sh
 
 cp "$SRC/usr/bin/smstrun-restart.sh" /usr/bin/smstrun-restart.sh
 chmod +x /usr/bin/smstrun-restart.sh
+
+# 守护脚本：smstrun.py 只由 modeminit 在开机时拉一次，没有 respawn，
+# 死了短信转发就静默中断（实测 11/02 死过一次，到 12/01 才发现）。
+echo "==> 安装 smstrun-watchdog.sh 并挂到 cron（每 5 分钟自检）"
+cp "$SRC/usr/bin/smstrun-watchdog.sh" /usr/bin/smstrun-watchdog.sh
+chmod +x /usr/bin/smstrun-watchdog.sh
+if crontab -l 2>/dev/null | grep -q smstrun-watchdog; then
+    echo "    已有 cron 条目，跳过"
+else
+    { crontab -l 2>/dev/null; echo '*/5 * * * * /usr/bin/smstrun-watchdog.sh # smstrun守护'; } | crontab -
+    echo "    已添加 cron 条目"
+fi
+
+# 2026-12-01 起 AT 端口由 smstrun.sh 每轮动态探测，不再维护 /dev/ttyUSB1
+# 符号链接。旧 hotplug 脚本创建的链接会在模组重枚举时挡住内核建真节点，
+# 把 AT 通道锁死，必须清掉。
+if [ -f /etc/hotplug.d/usb/50-map-at ]; then
+    echo "==> 移除废弃的 hotplug 端口映射（改用动态探测）"
+    mv /etc/hotplug.d/usb/50-map-at /etc/hotplug.d/usb/50-map-at.disabled.$(date +%Y%m%d)
+fi
+if [ -L /dev/ttyUSB1 ]; then
+    echo "==> 清理遗留的 /dev/ttyUSB1 符号链接"
+    rm -f /dev/ttyUSB1
+fi
+
 cp "$SRC/usr/bin/patch-modem-lua.py" /usr/bin/patch-modem-lua.py
 chmod +x /usr/bin/patch-modem-lua.py
 

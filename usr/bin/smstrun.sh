@@ -44,14 +44,36 @@ tmo() {
 # 测试注入点：设了 SMSTRUN_RAW_FILE 就直接读该文件的原始 AT 输出，便于在没有模组的
 # 机器上验证过滤与去重（tests/test_sms_order.sh 用它）。配合上面的 SEEN/OUT/TMP 覆盖，
 # 整个脚本可以完全跑在 /tmp 里，不碰真实状态。
-# 2026-10-07 自愈: 模组 USB 重连后 AT 端口可能漂移(ttyUSB1 被 cdc_ncm 抢走过)。
-# sendat 1 拿不到有效 CMGL 输出时, 探测其余 ttyUSB 口, 找到活口就更新
-# /dev/ttyUSB1 符号链接, 本轮立即用新端口重试。
-find_live_at() {
+# 2026-12-01 端口发现重构(取代 10-07 的符号链接方案):
+# 旧方案维护 /dev/ttyUSB1 符号链接指向"活口", 但模组 USB 重枚举时内核会把
+# ttyUSB1 这个编号分给真实接口, 悬空符号链接挡住 mdev 创建真节点, AT 通道
+# 彻底锁死(实测 11/02 锁死后静默空跑到 12/01, "未检测到新消息"照常打印)。
+# 改为不做任何链接: 每轮动态探测活口, 缓存到 $ATPORT_CACHE, 用前校验,
+# 失效重探。配套的 /etc/hotplug.d/usb/50-map-at 同步废弃。
+ATPORT_CACHE=${SMSTRUN_ATPORT:-/tmp/smstrun-atport}
+
+probe_at() {
+    # 先补建缺失的 /dev 节点: 内核侧 ttyUSBn 存在但 /dev 下没有时(典型是旧符号
+    # 链接挡住了 mdev 创建, 链接删掉后 mdev 也不会回头补), 按 sysfs 里的主次设备号
+    # 自己 mknod。不做这步, 端口探测会永远漏掉那个口。
+    for s in /sys/class/tty/ttyUSB*; do
+        [ -e "$s" ] || continue
+        n="${s##*/}"; n="${n#ttyUSB}"
+        [ -c "/dev/ttyUSB$n" ] && continue
+        maj=$(cut -d: -f1 "$s/dev" 2>/dev/null)
+        min=$(cut -d: -f2 "$s/dev" 2>/dev/null)
+        [ -n "$maj" ] && [ -n "$min" ] || continue
+        mknod "/dev/ttyUSB$n" c "$maj" "$min" 2>/dev/null && {
+            chmod 660 "/dev/ttyUSB$n" 2>/dev/null
+            chown root:dialout "/dev/ttyUSB$n" 2>/dev/null
+            logger -t smstrun "created missing /dev/ttyUSB$n ($maj:$min)"
+        }
+    done
+
     for t in /dev/ttyUSB*; do
         [ -c "$t" ] || continue
+        [ -L "$t" ] && continue   # 符号链接不是真口(旧方案残留)
         n="${t##*/}"; n="${n#ttyUSB}"
-        [ "$n" = "1" ] && continue
         out=$(tmo 4 sendat "$n" AT 2>/dev/null | tr -d '\r')
         case "$out" in
             *OK*) echo "$n"; return 0 ;;
@@ -60,15 +82,46 @@ find_live_at() {
     return 1
 }
 
+at_port() {
+    # 缓存口先校验, 存活直接用; 否则重探并更新缓存
+    if [ -f "$ATPORT_CACHE" ]; then
+        n=$(cat "$ATPORT_CACHE" 2>/dev/null)
+        case "$n" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ -c "/dev/ttyUSB$n" ] && [ ! -L "/dev/ttyUSB$n" ]; then
+                    out=$(tmo 4 sendat "$n" AT 2>/dev/null | tr -d '\r')
+                    case "$out" in
+                        *OK*) echo "$n"; return 0 ;;
+                    esac
+                fi
+                ;;
+        esac
+        rm -f "$ATPORT_CACHE"
+        logger -t smstrun "cached AT port dead, re-probing"
+    fi
+    n=$(probe_at) || return 1
+    echo "$n" > "$ATPORT_CACHE"
+    logger -t smstrun "AT port resolved: ttyUSB$n"
+    echo "$n"
+}
+
+# 测试注入(SMSTRUN_RAW_FILE)时不碰真实模组, ATP 留空
+if [ -z "$SMSTRUN_RAW_FILE" ]; then
+    ATP=$(at_port)
+    [ -n "$ATP" ] || logger -t smstrun "no AT port available this round"
+fi
+
 # 2026-10-16 存储管理:
 # 短信存 SIM(SM) 只有 50 槽, 满了就收不到新短信。每轮检查用量, 超 80%
 # 就按索引从小到大删 REC READ(已读) 短信, 降到 60% 为止。未读不碰,
 # 不影响未转发成功的短信。存储介质保持模组默认(SM), 不主动切换。
 ensure_storage() {
-    # 已指定测试输入时跳过, 不碰真实模组
+    # 已指定测试输入或本轮没探到 AT 口时跳过, 不碰真实模组
     [ -n "$SMSTRUN_RAW_FILE" ] && return 0
+    [ -n "$ATP" ] || return 0
 
-    st=$(tmo 6 sendat 1 'AT+CPMS?' 2>/dev/null | tr -d '\r' | grep '^+CPMS:')
+    st=$(tmo 6 sendat "$ATP" 'AT+CPMS?' 2>/dev/null | tr -d '\r' | grep '^+CPMS:')
     [ -n "$st" ] || return 0
 
     # +CPMS: "SM",used,total,... 取第一组 used/total
@@ -83,12 +136,12 @@ ensure_storage() {
         logger -t smstrun "storage ${used}/${total} >= 80%, purging read SMS"
         i=0
         while [ $i -lt 64 ]; do
-            cur=$(tmo 6 sendat 1 'AT+CPMS?' 2>/dev/null | tr -d '\r' | grep '^+CPMS:' | awk -F',' '{print $2}')
+            cur=$(tmo 6 sendat "$ATP" 'AT+CPMS?' 2>/dev/null | tr -d '\r' | grep '^+CPMS:' | awk -F',' '{print $2}')
             case "$cur" in ''|*[!0-9]*) break ;; esac
             [ $((cur * 100 / total)) -lt 60 ] && break
-            first_read=$(tmo 8 sendat 1 'AT+CMGL=1' 2>/dev/null | tr -d '\r' | sed -n 's/^+CMGL: \([0-9][0-9]*\),.*/\1/p' | head -n1)
+            first_read=$(tmo 8 sendat "$ATP" 'AT+CMGL=1' 2>/dev/null | tr -d '\r' | sed -n 's/^+CMGL: \([0-9][0-9]*\),.*/\1/p' | head -n1)
             [ -n "$first_read" ] || break
-            tmo 6 sendat 1 "AT+CMGD=$first_read" >/dev/null 2>&1
+            tmo 6 sendat "$ATP" "AT+CMGD=$first_read" >/dev/null 2>&1
             i=$((i + 1))
         done
         logger -t smstrun "purge done after $i deletions"
@@ -100,18 +153,29 @@ ensure_storage
 if [ -n "$SMSTRUN_RAW_FILE" ] && [ -f "$SMSTRUN_RAW_FILE" ]; then
     rec=$(tr -d '\r' < "$SMSTRUN_RAW_FILE" | grep -v '^\^')
 else
-    rec=$(tmo 12 sendat 1 AT+CMGL=4 2>/dev/null | tr -d '\r' | grep -v '^\^')
-    case "$rec" in
-        *+CMGL:*) : ;;  # 端口正常
-        *)
-            live=$(find_live_at)
-            if [ -n "$live" ]; then
-                ln -sf "/dev/ttyUSB$live" /dev/ttyUSB1
-                logger -t smstrun "AT port drifted; remapped /dev/ttyUSB1 -> /dev/ttyUSB$live"
-                rec=$(tmo 12 sendat 1 AT+CMGL=4 2>/dev/null | tr -d '\r' | grep -v '^\^')
-            fi
-            ;;
-    esac
+    rec=''
+    if [ -n "$ATP" ]; then
+        rec=$(tmo 12 sendat "$ATP" AT+CMGL=4 2>/dev/null | tr -d '\r' | grep -v '^\^')
+        case "$rec" in
+            # 有 +CMGL: 说明有短信; 只有 OK 说明存储是空的但口活着 —— 两种都算正常。
+            # 早期只认 +CMGL:, 空存储会被当成端口失效, 每轮白重探一次(还刷 syslog)。
+            *+CMGL:*|*OK*) : ;;
+            *)
+                # 缓存口本轮失效(模组重枚举): 强制重探一次再试
+                rm -f "$ATPORT_CACHE"
+                ATP=$(probe_at)
+                if [ -n "$ATP" ]; then
+                    echo "$ATP" > "$ATPORT_CACHE"
+                    logger -t smstrun "AT port re-probed: ttyUSB$ATP"
+                    rec=$(tmo 12 sendat "$ATP" AT+CMGL=4 2>/dev/null | tr -d '\r' | grep -v '^\^')
+                else
+                    logger -t smstrun "AT port lost mid-round, skipping"
+                fi
+                ;;
+        esac
+    else
+        logger -t smstrun "no AT port, skipping collection this round"
+    fi
 fi
 
 : > "$TMP"
